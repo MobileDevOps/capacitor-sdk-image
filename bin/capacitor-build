@@ -1,0 +1,214 @@
+#!/bin/bash
+# Builds the Android app of a Capacitor project: installs the dependencies, builds the
+# web app, syncs it into the Android project and runs Gradle.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: capacitor-build [options] [-- <Gradle arguments>]
+
+Builds the Android app of the Capacitor project in the current folder.
+
+Options:
+  --debug            Build a debug APK, which you can install directly (default)
+  --release          Build a release APK
+  --aab              Build a release app bundle (AAB) for Google Play
+  --script <name>    Script in package.json that builds the web app (default: build)
+  --skip-install     Don't install the dependencies
+  --skip-web         Don't build the web app
+  -h, --help         Show this help
+
+Release builds are signed if you set these environment variables:
+  ANDROID_KEYSTORE_FILE       Path to the key store, or
+  ANDROID_KEYSTORE_BASE64     Content of the key store, base64 encoded
+  ANDROID_KEYSTORE_PASSWORD   Password of the key store
+  ANDROID_KEY_ALIAS           Alias of the key
+  ANDROID_KEY_PASSWORD        Password of the key (default: password of the key store)
+
+Examples:
+  capacitor-build
+  capacitor-build --aab
+  capacitor-build --release --script build:staging
+  capacitor-build -- --stacktrace
+USAGE
+}
+
+step() { printf '\n==> %s\n' "$*"; }
+fail() { printf '\nError: %s\n' "$1" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; exit 1; }
+
+output="debug"
+script="build"
+install=true
+web=true
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --debug) output="debug" ;;
+    --release) output="release" ;;
+    --aab) output="aab" ;;
+    --script) [ $# -gt 1 ] || fail "--script needs a name"; script="$2"; shift ;;
+    --skip-install) install=false ;;
+    --skip-web) web=false ;;
+    -h | --help) usage; exit 0 ;;
+    --) shift; break ;;
+    *) usage >&2; fail "Unknown option: $1" ;;
+  esac
+  shift
+done
+gradle_args=("$@")
+
+# --- Check the project ------------------------------------------------------------------
+
+project="$PWD"
+[ -f package.json ] || fail "No package.json in $project" \
+  "Run the command in the root folder of your web project, and mount it with" \
+  "-v \"\$PWD:/home/mobiledevops/app\" if you use docker run."
+
+has_dependency() {
+  node -e 'const p = require(process.argv[1]); process.exit({ ...p.dependencies, ...p.devDependencies }[process.argv[2]] ? 0 : 1)' \
+    "$project/package.json" "$1"
+}
+if ! compgen -G "capacitor.config.*" > /dev/null; then
+  fail "This project doesn't use Capacitor yet, there is no capacitor.config file" \
+    "Add it once with:" \
+    "  npm install @capacitor/core @capacitor/android && npm install -D @capacitor/cli" \
+    "  npx cap init"
+fi
+if [ ! -d android ] && ! has_dependency @capacitor/android; then
+  fail "The project has no Android platform" "Add it once with: npm install @capacitor/android"
+fi
+
+# Lock files can be in a parent folder, if the project is part of a monorepo
+root="$project"
+while ! compgen -G "$root/package-lock.json" > /dev/null && [ ! -f "$root/yarn.lock" ] \
+  && [ ! -f "$root/pnpm-lock.yaml" ] && [ ! -f "$root/bun.lock" ]; do
+  if [ "$root" = "/" ]; then root="$project"; break; fi
+  root="$(dirname "$root")"
+done
+if [ -f "$root/pnpm-lock.yaml" ]; then pm="pnpm"
+elif [ -f "$root/yarn.lock" ]; then pm="yarn"
+elif [ -f "$root/bun.lock" ] && [ ! -f "$root/package-lock.json" ]; then
+  fail "Bun is not part of the image" "Install it with: npm install --global bun" \
+    "Then run bun install, and capacitor-build --skip-install"
+else pm="npm"; fi
+
+# Runs a program of the project, for example cap
+run_bin() {
+  case "$pm" in
+    npm) npx --no -- "$@" ;;
+    pnpm) pnpm exec "$@" ;;
+    yarn) yarn run "$@" ;;
+  esac
+}
+
+# --- Prepare signing --------------------------------------------------------------------
+
+keystore="${ANDROID_KEYSTORE_FILE:-}"
+temp="$(mktemp -d)"
+finish() {
+  local status=$?
+  rm -rf "$temp"
+  # The container runs as root. Give the created files to the owner of the project, so
+  # that they can be changed and deleted on a Linux host.
+  local owner
+  owner="$(stat -c %u:%g "$project")"
+  if [ "$(id -u)" = "0" ] && [ "${owner%%:*}" != "0" ]; then
+    find "$root" -user 0 -exec chown -h "$owner" {} + 2> /dev/null || true
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+sign=false
+if [ "$output" != "debug" ]; then
+  if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+    keystore="$temp/release.keystore"
+    (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -di > "$keystore") \
+      || fail "ANDROID_KEYSTORE_BASE64 is not valid base64"
+  fi
+  if [ -n "$keystore" ]; then
+    [ -f "$keystore" ] || fail "Key store not found: $keystore"
+    [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || fail "ANDROID_KEYSTORE_PASSWORD is not set"
+    [ -n "${ANDROID_KEY_ALIAS:-}" ] || fail "ANDROID_KEY_ALIAS is not set"
+    export ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS
+    export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+    # Find a wrong password or alias before the build, not after it
+    keytool -list -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+      -alias "$ANDROID_KEY_ALIAS" > "$temp/keytool.log" 2>&1 \
+      || fail "Can't open the key \"$ANDROID_KEY_ALIAS\" in the key store" "$(tail -n 1 "$temp/keytool.log")"
+    keystore="$(realpath "$keystore")"
+    sign=true
+  fi
+fi
+
+# --- Build ------------------------------------------------------------------------------
+
+if $install; then
+  step "Installing dependencies with $pm"
+  cd "$root"
+  case "$pm" in
+    npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
+    # CI=true: pnpm must not ask before it replaces node_modules
+    pnpm) CI=true pnpm install --frozen-lockfile ;;
+    yarn)
+      if [[ "$(yarn --version)" == 1.* ]]; then yarn install --frozen-lockfile
+      else yarn install --immutable; fi ;;
+  esac
+  cd "$project"
+fi
+
+if $web; then
+  step "Building the web app with the script \"$script\""
+  "$pm" run "$script"
+fi
+
+if [ ! -d android ]; then
+  step "Creating the Android project"
+  run_bin cap add android
+fi
+
+step "Syncing the web app into the Android project"
+run_bin cap sync android
+
+case "$output" in
+  debug) task="assembleDebug"; pattern="*/outputs/apk/*debug*.apk" ;;
+  release) task="assembleRelease"; pattern="*/outputs/apk/*release*.apk" ;;
+  aab) task="bundleRelease"; pattern="*/outputs/bundle/*release*.aab" ;;
+esac
+
+step "Building the Android app with $task"
+cd android
+chmod +x gradlew
+./gradlew --no-daemon "$task" "${gradle_args[@]}"
+cd "$project"
+
+mapfile -t files < <(find android/app/build/outputs -path "$pattern" -type f ! -name "*-signed.apk")
+[ ${#files[@]} -gt 0 ] || fail "Gradle created no app in android/app/build/outputs"
+
+if $sign; then
+  step "Signing the app"
+  apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+  for i in "${!files[@]}"; do
+    file="${files[$i]}"
+    if [ "$output" = "aab" ]; then
+      # Replace the signature, if build.gradle already signs the app bundle
+      zip -qd "$file" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" > /dev/null || true
+      jarsigner -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+        -keypass:env ANDROID_KEY_PASSWORD "$file" "$ANDROID_KEY_ALIAS" > /dev/null
+    else
+      signed="${file%.apk}"
+      signed="${signed%-unsigned}-signed.apk"
+      "$apksigner" sign --ks "$keystore" --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+        --ks-key-alias "$ANDROID_KEY_ALIAS" --key-pass env:ANDROID_KEY_PASSWORD \
+        --v4-signing-enabled false --out "$signed" "$file"
+      files[i]="$signed"
+    fi
+  done
+fi
+
+step "Done"
+for file in "${files[@]}"; do
+  printf '%s (%s)\n' "$file" "$(du -h "$file" | cut -f1)"
+done
+if [[ "$output" != "debug" && "$sign" = false ]]; then
+  echo "capacitor-build didn't sign the app, see capacitor-build --help"
+fi
